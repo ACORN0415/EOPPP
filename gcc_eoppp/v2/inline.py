@@ -4,7 +4,7 @@ inline.py — 2.0 IR 함수 인라이닝.
 하드웨어에 CALL/RETURN 이 없으므로 [M-inline] 호출은 모두 호출 지점에 펼친다:
   호출 블록을 호출 지점에서 둘로 나눔 → 인자를 피호출 함수 매개변수(이름 앞에 고유 접두사)로 복사
   → 피호출 함수 블록들(라벨/변수에 같은 접두사) → ret 은 결과 복사 + 이어지는 블록으로 jump.
-재귀(직접/간접)는 펼칠 수 없으므로 거부한다.
+재귀 호출 그래프는 recursion.py의 프레임·반환 분기 변환으로 전달한다.
 """
 
 import copy
@@ -33,6 +33,9 @@ def _rename_instr(ins, ren):
 
 def inline_all(fn, library, max_depth=16):
     """fn 안의 모든 call 을 library {이름: IR 함수} 로 펼친 새 IR 함수를 돌려준다."""
+    from .recursion import has_recursion, lower_recursive
+    if has_recursion(fn, library):
+        return lower_recursive(fn, library)
     fn = copy.deepcopy(fn)
     counter = [0]
 

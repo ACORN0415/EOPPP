@@ -5,12 +5,30 @@
 #   예: ./run.sh eoppp_test.c
 #       ./run.sh eoppp_test2.c
 
+set -u
+CALLER_DIR=$PWD
+ROOT=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+cd -- "$ROOT" || exit 1
 export PYTHONIOENCODING=utf-8
-export PYTHONPATH=$PYTHONPATH:./gcc_eoppp
+export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$ROOT/gcc_eoppp"
+OUT=${EOPPP_OUT_DIR:-$ROOT/eflow_out}
+export EOPPP_OUT_DIR="$OUT"
 
 # 소스 파일: 인자가 없으면 기본값
 SRC=${1:-eoppp_test.c}
-SRC_PATH="./gcc_eoppp/${SRC}"
+case "$SRC" in
+    /*) SRC_PATH="$SRC" ;;
+    *)
+        if [ -f "$CALLER_DIR/$SRC" ]; then
+            SRC_PATH="$CALLER_DIR/$SRC"
+        else
+            SRC_PATH="$ROOT/gcc_eoppp/$SRC"
+        fi
+        ;;
+esac
+
+mkdir -p -- "$OUT" || exit 1
+rm -f -- "$OUT/total_program_z.mif" "$OUT/total_program_y.mif" "$OUT/symbols.json"
 
 if [ ! -f "$SRC_PATH" ]; then
     echo "[Error] ${SRC_PATH} not found"
@@ -21,37 +39,39 @@ echo "=== EOPPP eFLOW Compiler ==="
 echo "Source: ${SRC}"
 echo ""
 
-# 출력 디렉토리 생성 + 이전 결과 정리
-mkdir -p ./eflow_out
-rm -f ./eflow_out/total_program_z.mif ./eflow_out/total_program_y.mif
-
 # GCC 실행 (stderr는 에러 로그로)
 gcc -fplugin=./gcc-python-plugin/python.so \
     -fplugin-arg-python-script=./main.py \
     -O0 \
-    "${SRC_PATH}" -c -o /dev/null 2>./eflow_out/error.log
+    "${SRC_PATH}" -c -o /dev/null 2>"$OUT/error.log"
+GCC_STATUS=$?
 
 # 결과 확인
-if [ -f "./eflow_out/total_program_z.mif" ]; then
+if [ "$GCC_STATUS" -eq 0 ] && [ -s "$OUT/total_program_z.mif" ] && [ -s "$OUT/total_program_y.mif" ]; then
     echo "[Success] MIF files generated"
     echo ""
     echo "Output:"
-    echo "  eflow_out/total_program_z.mif"
-    echo "  eflow_out/total_program_y.mif"
+    echo "  $OUT/total_program_z.mif"
+    echo "  $OUT/total_program_y.mif"
     echo ""
     echo "Log files:"
-    echo "  eflow_out/gimple_ir.log    - GIMPLE SSA IR dump (PHI nodes + SSA versions)"
-    echo "  eflow_out/checker.log      - Checker 검증 결과 (PASS/FAIL)"
-    echo "  eflow_out/generator.log    - Generator 처리 결과 (features, reg_map)"
-    echo "  eflow_out/metrics.log      - 정량 지표 (코어 사용률, mesh, 사이클, 시간)"
+    echo "  $OUT/gimple_ir.log"
+    echo "  $OUT/checker.log"
+    echo "  $OUT/generator.log"
+    echo "  $OUT/metrics.log (v1), $OUT/v2.log (v2)"
 else
     echo "[Error] MIF generation failed."
     echo ""
     echo "Check error log:"
-    echo "  eflow_out/error.log"
+    echo "  $OUT/error.log"
     echo ""
     # 에러 내용 표시
-    if [ -f "./eflow_out/error.log" ] && [ -s "./eflow_out/error.log" ]; then
-        tail -20 ./eflow_out/error.log
+    if [ -s "$OUT/error.log" ]; then
+        tail -20 "$OUT/error.log"
     fi
+    if [ -s "$OUT/checker.log" ]; then
+        tail -20 "$OUT/checker.log"
+    fi
+    rm -f -- "$OUT/total_program_z.mif" "$OUT/total_program_y.mif" "$OUT/symbols.json"
+    exit 1
 fi

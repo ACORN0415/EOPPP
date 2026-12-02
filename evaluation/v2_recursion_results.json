@@ -1,0 +1,55 @@
+{
+  "date": "2026-10-29",
+  "model": "M1-M8; FPGA not executed",
+  "default_call_depth": 8,
+  "setting_range": [
+    1,
+    64
+  ],
+  "c_fixture": {
+    "file": "gcc_eoppp/eoppp_v2_recursion.c",
+    "functions": 5,
+    "rows": 396,
+    "cycles": 1439,
+    "max_cores": 53,
+    "expected_returns": {
+      "recursive_sum": 15,
+      "recursive_fib": 8,
+      "recursive_twice": 1006,
+      "mutual_tail": 0,
+      "parallel_tail_args": 201
+    }
+  },
+  "rtpg": {
+    "programs": 10000,
+    "match": 3506,
+    "rejected": 6275,
+    "resource_limit": 219,
+    "mismatch": 0,
+    "unexpected_error": 0,
+    "exit_code": 1,
+    "exit_reason": "runtime stack_overflow is not a passing test"
+  },
+  "additional_checks": [
+    "non-tail mutual recursion",
+    "caller locals survive nested calls",
+    "helper and recursive return dispatch",
+    "depth limits 2,4,8",
+    "non-tail depth 12",
+    "int and void tail recursion 1000 iterations with depth 1",
+    "parallel tail-call arguments",
+    "invalid return selector trap",
+    "invalid depth settings",
+    "runtime limit CLI returns nonzero"
+  ],
+  "regressions": {
+    "passed": 30,
+    "failed": 0
+  },
+  "default_differential": {
+    "c_files": 4,
+    "functions": 18,
+    "match_files": 4,
+    "mismatch": 0
+  }
+}

@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+from pathlib import Path
 
 ADD, EQZ, GTZ, LTZ, NEQZ, LTEZ, GTEZ = 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06
 SMT, UMT, SRSH, LSH, LXY = 0x08, 0x09, 0x0A, 0x0B, 0x1F
@@ -34,7 +35,7 @@ def s32(x):
 
 def read_mif(path):
     words = {}
-    for line in open(path, encoding="utf-8"):
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
         m = re.match(r"\s*(\d+)\s*:\s*([0-9a-fA-F]+)\s*;", line)
         if m:
             words[int(m.group(1))] = int(m.group(2), 16)
@@ -130,25 +131,14 @@ class Machine:
 
     def run(self, max_cycles=2_000_000, halt_gpc=None):
         while self.cycles < max_cycles:
-            if self.gpc >= self.n_rows or self.row_is_empty(self.gpc):
+            if not 0 <= self.gpc < self.n_rows:
+                return "invalid_gpc"
+            if self.row_is_empty(self.gpc):
                 return "halt"
             if halt_gpc is not None and self.gpc == halt_gpc:
                 return "halt"
-            before = self.gpc
             self.step()
-            if self.gpc == before and self._self_loop_halt(before):
-                return "halt"
         return "timeout"
-
-    def _self_loop_halt(self, g):
-        """정지 행: 자기 자신으로만 분기하고 다른 연산이 없는 행."""
-        for c in range(128):
-            z = self.Z.get(g * 128 + c, 0)
-            op = z & 0x1F
-            if op not in (ADD,) and not (op <= GTEZ and z & HOLD and self.X[c] == g):
-                return False
-        return any((self.Z.get(g * 128 + c, 0) & 0x1F) in BRANCH_TEST
-                   and self.X[c] == g for c in range(128))
 
 
 def run_dir(out_dir, inputs=None, max_cycles=2_000_000):
@@ -157,7 +147,7 @@ def run_dir(out_dir, inputs=None, max_cycles=2_000_000):
     inputs: {배열 이름: 값 목록} (없으면 C 초기값)"""
     z = read_mif(os.path.join(out_dir, "total_program_z.mif"))
     y = read_mif(os.path.join(out_dir, "total_program_y.mif"))
-    sym = json.load(open(os.path.join(out_dir, "symbols.json")))
+    sym = json.loads(Path(out_dir, "symbols.json").read_text(encoding="utf-8"))
     m = Machine(z, y)
     funcs = sym["functions"]
     results = {}
@@ -174,11 +164,17 @@ def run_dir(out_dir, inputs=None, max_cycles=2_000_000):
                 data = (inputs or {}).get(arr, info.get("init", []))
                 m.A[info["core"]] = list(data)
         cur = inside
-        if g >= m.n_rows or m.row_is_empty(g) or g == sym.get("halt_gpc"):
+        if inside is not None and str(g) in inside.get("traps", {}):
+            status = inside["traps"][str(g)]
+            break
+        if not 0 <= g < m.n_rows:
+            status = "invalid_gpc"
+            break
+        if m.row_is_empty(g) or g == sym.get("halt_gpc"):
             status = "halt"
             break
         m.step()
-    if cur is not None and cur["name"] not in results:
+    if status == "halt" and cur is not None and cur["name"] not in results:
         results[cur["name"]] = _snapshot(m, cur)
     return m, sym, status, results
 

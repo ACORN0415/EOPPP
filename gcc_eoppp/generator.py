@@ -908,6 +908,8 @@ class EFlowGenerator:
                 extra_lines=cc.get("extra_cmt"))
 
     def write_all(self):
+        if max((*self.buffer_z, *self.buffer_y), default=-1) >= self.mif_depth:
+            raise GenerationError(f"Program exceeds MIF capacity ({self.mif_depth} words)")
         path_z = os.path.join(self.output_dir, "total_program_z.mif")
         path_y = os.path.join(self.output_dir, "total_program_y.mif")
         self._write_mif_file(path_z, self.buffer_z, self.buffer_cmt, "Z-Bank (Instruction)", None)
@@ -2108,7 +2110,8 @@ class EFlowGenerator:
         self.buffer_cmt[addr] = base
 
     def _write_mif_file(self, path, data_dict, cmt_dict, desc, header):
-        total_gpcs = 16; end_addr = total_gpcs * 128 - 1
+        total_gpcs = max(16, (max(data_dict, default=-1) + 128) // 128)
+        end_addr = total_gpcs * 128 - 1
         with open(path, "w", encoding="utf-8") as f:
             f.write("-- single-line comment\n")
             f.write(f"DEPTH = {self.mif_depth}; -- The size of memory in words\n")

@@ -10,10 +10,13 @@ Usage: python3 v2_ir_fuzz.py [N] [--seed S]
 """
 
 import argparse
+import json
 import os
 import random
 import sys
 import tempfile
+from collections import Counter
+from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "gcc_eoppp"))
 from v2.ir import Interpreter            # noqa: E402
@@ -120,9 +123,11 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("n", nargs="?", type=int, default=500)
     ap.add_argument("--seed", type=int, default=1)
+    ap.add_argument("--fail-dir", help="save mismatching IR programs for reproduction")
     a = ap.parse_args()
     rng = random.Random(a.seed)
     ok = mism = rej = 0
+    reasons = Counter()
     rows, cycles = [], []
     with tempfile.TemporaryDirectory() as d:
         for i in range(a.n):
@@ -135,8 +140,7 @@ def main():
                 sym = compile_program([fn], d)
             except V2Error as e:
                 rej += 1
-                if rej <= 0:
-                    print(f"[reject] p{i}: {e}")
+                reasons["core capacity" if "cores (>" in str(e) else str(e)] += 1
                 continue
             m, sym, status, res = run_dir(d)
             r = res.get(fn["name"], {})
@@ -152,15 +156,21 @@ def main():
                 cycles.append(m.cycles)
             else:
                 mism += 1
+                if a.fail_dir:
+                    Path(a.fail_dir).mkdir(parents=True, exist_ok=True)
+                    Path(a.fail_dir, f"seed{a.seed}-p{i}.json").write_text(json.dumps(fn, indent=2) + "\n")
                 if mism <= 5:
                     print(f"[MISMATCH] p{i}: status={status} ref={ref} sim={r.get('return')} "
                           f"out_ref={written} out_sim={out_sim} warnings={m.warnings[:2]}")
     print(f"programs {a.n}: match {ok}, mismatch {mism}, rejected {rej}")
+    for reason, count in reasons.most_common():
+        print(f"rejected {count}: {reason}")
     if rows:
         rows.sort(); cycles.sort()
         print(f"rows/function median {rows[len(rows) // 2]} max {rows[-1]}; "
               f"cycles median {cycles[len(cycles) // 2]} max {cycles[-1]}")
+    return int(mism > 0)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

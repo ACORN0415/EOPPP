@@ -13,13 +13,18 @@ docs/EOPPP_v2_execution_model.md 의 가정을 따른다. 코드의 [M*] 표시�
 """
 
 import math
+import os
 import random
 from collections import defaultdict, deque
 
 try:
     from .ir import instr_reads, successors, wrap32
+    from .optimize import reuse_registers
+    from .ranges import safe_comparisons
 except ImportError:                       # GCC 플러그인 안에서는 패키지 없이 import
     from ir import instr_reads, successors, wrap32
+    from v2.optimize import reuse_registers
+    from v2.ranges import safe_comparisons
 
 LO, HI = -16, 15                          # [M6] Y-마스크 윈도우 (src - dst)
 N_CORES = 126                             # r126/r127 예약
@@ -30,11 +35,11 @@ OP = {"ADD": 0x00, "EQZ": 0x01, "GTZ": 0x02, "NEQZ": 0x04, "GTEZ": 0x06,
 XD_MEM, HOLD, A_RD, A_WR, A_INC = 1 << 6, 1 << 11, 1 << 12, 1 << 13, 1 << 14
 UNVERIFIED = {"SRSH", "EQZ", "NEQZ"}      # ISA 문서에는 있으나 FPGA 미검증
 
-# [3.3] 비교 → (T로 가는 코어, F로 가는 코어). ("a-b") = a + (-b) 합
+# Equality remains valid under wrapped subtraction; ordering uses select_ordered.
 BRANCH_PAIRS = {
-    ">":  (("GTZ", "a-b"), ("GTEZ", "b-a")),
+    ">": (("GTZ", "a-b"), ("GTEZ", "b-a")),
     ">=": (("GTEZ", "a-b"), ("GTZ", "b-a")),
-    "<":  (("GTZ", "b-a"), ("GTEZ", "a-b")),
+    "<": (("GTZ", "b-a"), ("GTEZ", "a-b")),
     "<=": (("GTEZ", "b-a"), ("GTZ", "a-b")),
     "==": (("EQZ", "a-b"), ("NEQZ", "a-b")),
     "!=": (("NEQZ", "a-b"), ("EQZ", "a-b")),
@@ -43,6 +48,10 @@ BRANCH_PAIRS = {
 
 class V2Error(Exception):
     """2.0 일반 경로로 번역할 수 없음."""
+
+
+class PlacementError(V2Error):
+    """Core capacity or mesh placement failure; another allocation may work."""
 
 
 class Micro:
@@ -55,7 +64,7 @@ class Micro:
 
     def reads(self):
         r = list(self.srcs)
-        if self.kind in ("smt", "srsh"):
+        if self.kind in ("smt", "srsh", "branch"):
             r.append(self.dst)           # 자기 코어 값을 읽는다 [M6]
         return r
 
@@ -64,9 +73,14 @@ class Micro:
 
 
 class FunctionBackend:
-    def __init__(self, fn, base_gpc, exit_gpc_fn):
+    def __init__(self, fn, base_gpc, exit_gpc_fn, optimize=None):
         """exit_gpc_fn: 함수가 끝난 뒤 갈 GPC를 레이아웃 후에 돌려주는 함수."""
-        self.fn = fn
+        self.optimize = (os.environ.get("EOPPP_V2_OPT", "on") != "off") if optimize is None else optimize
+        self.safe_order = safe_comparisons(fn) if self.optimize else set()
+        if self.optimize:
+            self.fn, self.aliases, self.allocation = reuse_registers(fn)
+        else:
+            self.fn, self.aliases, self.allocation = fn, {}, {}
         self.base_gpc = base_gpc
         self.exit_gpc_fn = exit_gpc_fn
         self.consts = {}                 # 값 → 코어 이름
@@ -75,6 +89,7 @@ class FunctionBackend:
         self.n_neg = 0
         self.unverified = set()
         self.arrays = {}                 # 배열 → {"core", "dir", "init"}
+        self.dynamic_branches = bool(fn.get("recursion"))
 
     # ------------------------------------------------------------------ 1. 선택
     def const(self, v):
@@ -184,6 +199,26 @@ class FunctionBackend:
         if t["kind"] == "br" and t["t"] == t["f"]:
             return []                     # 양쪽이 같으면 무조건 분기 (compile 에서 jump 처리)
         if t["kind"] == "br":
+            if self.dynamic_branches and t["cmp"] in ("==", "!="):
+                # Return dispatch has many literal site IDs. Materialize each
+                # ID in one shared scratch instead of allocating a core per ID.
+                a, b = t["a"], t["b"]
+                eq, literal = "~branch.eq", "~branch.literal"
+                if a[0] == "const" and b[0] == "var":
+                    a, b = b, a
+                if a[0] == b[0] == "const":
+                    out.append(Micro("literal", eq, imm=wrap32(a[1] - b[1])))
+                elif b[0] == "const":
+                    out.append(Micro("literal", literal, imm=wrap32(-b[1])))
+                    out.append(Micro("add", eq, [self.opnd(a), literal]))
+                else:
+                    self.select_instr({"op": "sub", "dst": eq, "a": a, "b": b}, out)
+                self.unverified.update(("EQZ", "NEQZ"))
+                ops = ("EQZ", "NEQZ") if t["cmp"] == "==" else ("NEQZ", "EQZ")
+                return [Micro("branch", self.branch_core(target), [eq], cmp=op, target=target)
+                        for op, target in zip(ops, (t["t"], t["f"]))]
+            if t["cmp"] not in ("==", "!=") and blk["name"] not in self.safe_order:
+                return self.select_ordered(t, out)
             pair = BRANCH_PAIRS[t["cmp"]]
             sums = {}
             for _, form in pair:
@@ -203,6 +238,31 @@ class FunctionBackend:
                                  note=f"{opname}({form}) -> {target}"))
             return res
         return []                         # jump/ret 은 레이아웃에서 결정
+
+    def select_ordered(self, t, out):
+        """Overflow-safe signed comparison using four shared scratch cores.
+
+        Let sa=a>>31, sb=b>>31, sd=wrap32(a-b)>>31 (each 0 or -1).
+        The signed less-than flag is (sa - sb + sd)>>1:
+        same signs -> sd; a negative/b nonnegative -> -1; the reverse -> 0.
+        All sums except the intentional wrapped a-b are in [-2, 1].
+        """
+        a, b = t["a"], t["b"]
+        if t["cmp"] in (">", "<="):
+            a, b = b, a
+        sa, sb, sd, flag = ("~cmp.a", "~cmp.b", "~cmp.d", "~cmp.flag")
+        for dst, operand in ((sa, a), (sb, b)):
+            self.select_instr({"op": "shr", "dst": dst, "a": operand, "b": ("const", 31)}, out)
+        self.select_instr({"op": "sub", "dst": sd, "a": a, "b": b}, out)
+        self.select_instr({"op": "shr", "dst": sd, "a": ("var", sd), "b": ("const", 31)}, out)
+        out.append(Micro("smt", sb, imm=-1, note="comparison: -sign(b)"))
+        out.append(Micro("add", flag, [sa, sb, sd], note="comparison: sign(a)-sign(b)+sign(a-b)"))
+        out.append(Micro("srsh", flag, imm=1, note="comparison: signed less-than flag"))
+        self.unverified.update(("SRSH", "EQZ", "NEQZ"))
+        ops = ("NEQZ", "EQZ") if t["cmp"] in ("<", ">") else ("EQZ", "NEQZ")
+        return [Micro("branch", self.branch_core(target), [flag], cmp=op, target=target,
+                      note=f"{op}(signed comparison) -> {target}")
+                for op, target in zip(ops, (t["t"], t["f"]))]
 
     # ------------------------------------------------------------- 2. 스케줄링
     @staticmethod
@@ -226,7 +286,7 @@ class FunctionBackend:
         n_rows = 1 + max((u.row for u in micros), default=-1)
         if branches:
             brow = max([n_rows - 1, 0] + [last_write[r] + 1 for b in branches
-                                          for r in b.srcs if r in last_write])
+                                          for r in b.reads() if r in last_write])
             for b in branches:
                 b.row = brow
             n_rows = brow + 1
@@ -305,6 +365,18 @@ class FunctionBackend:
                     Micro("branch", bc, [bc], cmp="GTZ", target=target,
                           note=f"jump -> {target}"))
 
+        if self.dynamic_branches:
+            # Recursive frames have many static destinations. Load up to two
+            # branch targets per block instead of reserving a core per target.
+            for micros, branches in per_block.values():
+                loads = []
+                for k, branch in enumerate(branches):
+                    previous = branch.dst
+                    branch.dst = f"~branch.slot{k}"
+                    branch.srcs = [branch.dst if s == previous else s for s in branch.srcs]
+                    loads.append(Micro("target", branch.dst, target=branch.target,
+                                       note=f"branch target {branch.target}"))
+                micros[:0] = loads
         self.place(per_block)
 
         # 블록별 행 수
@@ -353,7 +425,7 @@ class FunctionBackend:
         pos = None
         for rnd in range(10):
             if len(nodes) > N_CORES:
-                raise V2Error(f"needs {len(nodes)} cores (> {N_CORES})")
+                raise PlacementError(f"needs {len(nodes)} cores (> {N_CORES})")
             es = sorted(set(edges()))
             pos = self.anneal(nodes, es, pos, temp0=24 if rnd == 0 else 6)
             bad = {e for e in es if not LO <= pos[e[1]] - pos[e[0]] <= HI}
@@ -374,7 +446,7 @@ class FunctionBackend:
                     path.insert(i, r)
                     break                                  # 연결당 한 라운드에 하나씩
         else:
-            raise V2Error("mesh window: placement did not converge")
+            raise PlacementError("mesh window: placement did not converge")
         self.pos = pos
         self._route(per_block)
 
@@ -485,11 +557,19 @@ class FunctionBackend:
         for name in order:
             for b in per_block[name][1]:
                 b.target = exit_gpc if b.target == "__exit__" else start[b.target]
-                self.init[b.dst] = b.target                  # [M3] 분기 코어 X = 목표 GPC
+                if not self.dynamic_branches:
+                    self.init[b.dst] = b.target              # [M3] 분기 코어 X = 목표 GPC
+            for u in per_block[name][0]:
+                if u.kind == "target":
+                    u.imm = exit_gpc if u.target == "__exit__" else start[u.target]
 
         # 초기화 행: 할당된 모든 코어를 LXY (초기값 없으면 0). LXY는 A-bank 주소도 0으로 [M7a]
         rows = {self.base_gpc: {c: ("LXY", self.init.get(n, 0), f"{n}={self.init.get(n, 0)}")
                                 for n, c in self.pos.items()}}
+        if not rows[self.base_gpc]:
+            # A constant-return/void function still needs an executable entry
+            # row; an all-zero row is treated as end-of-program by loaders.
+            rows[self.base_gpc][0] = ("LXY", 0, "empty function entry")
         for name in order:
             micros, branches = per_block[name]
             for k in range(sizes[name]):
@@ -498,12 +578,15 @@ class FunctionBackend:
                 rows[start[name] + u.row][self.pos[u.dst]] = self._encode(u)
         self.end_gpc = end_gpc
         self.exit_gpc = exit_gpc
+        self.trap_gpcs = {str(start[n]): reason for n, reason in self.fn.get("traps", {}).items() if n in start}
         return rows
 
     def _encode(self, u):
         mask = 0
         for s in u.srcs:
             mask |= 1 << (16 + self.pos[s] - self.pos[u.dst])
+        if u.kind in ("target", "literal"):
+            return ("LXY", u.imm, u.note)
         if u.kind == "add":
             return ("ADD", (OP["ADD"], mask), u.note)
         if u.kind == "smt":
@@ -551,9 +634,14 @@ class FunctionBackend:
             "exit_gpc": self.exit_gpc, "return": ret,
             "arrays": {a: {"core": self.pos[i["core"]], "dir": i["dir"], "init": i["init"]}
                        for a, i in self.arrays.items()},
-            "vars": {n: c for n, c in self.pos.items()
-                     if not n.startswith(("#", "~", "@"))},
+            "vars": ({n: self.pos[r] for n, r in self.aliases.items() if r in self.pos}
+                     if self.optimize else {n: c for n, c in self.pos.items()
+                                           if not n.startswith(("#", "~", "@"))}),
+            "allocation": self.allocation,
+            "safe_comparisons": len(self.safe_order),
             "cores_used": len(self.pos), "rows": self.end_gpc - self.base_gpc + 1,
             "unverified_ops": sorted(self.unverified),
             "core_names": {str(c): inv[c] for c in sorted(inv)},
+            "traps": self.trap_gpcs,
+            "recursion": self.fn.get("recursion"),
         }

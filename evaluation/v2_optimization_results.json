@@ -1,0 +1,131 @@
+{
+  "date": "2026-10-29",
+  "basis": "M1-M8 simulator; EOPPP_V2_OPT=off vs on, same working tree",
+  "benchmarks": [
+    {
+      "source": "gcc_eoppp/eoppp_v2_test.c",
+      "off": {
+        "src": "gcc_eoppp/eoppp_v2_test.c",
+        "status": "match",
+        "detail": [],
+        "functions": 4,
+        "rows": 109,
+        "cycles": 2288,
+        "cores": 41,
+        "unverified": [
+          "EQZ",
+          "NEQZ",
+          "SRSH"
+        ]
+      },
+      "on": {
+        "src": "gcc_eoppp/eoppp_v2_test.c",
+        "status": "match",
+        "detail": [],
+        "functions": 4,
+        "rows": 81,
+        "cycles": 1917,
+        "cores": 34,
+        "unverified": [
+          "EQZ",
+          "NEQZ",
+          "SRSH"
+        ]
+      }
+    },
+    {
+      "source": "gcc_eoppp/eoppp_v2_kernels.c",
+      "off": {
+        "src": "gcc_eoppp/eoppp_v2_kernels.c",
+        "status": "match",
+        "detail": [],
+        "functions": 3,
+        "rows": 43,
+        "cycles": 1148,
+        "cores": 22,
+        "unverified": [
+          "EQZ",
+          "NEQZ",
+          "SRSH"
+        ]
+      },
+      "on": {
+        "src": "gcc_eoppp/eoppp_v2_kernels.c",
+        "status": "match",
+        "detail": [],
+        "functions": 3,
+        "rows": 31,
+        "cycles": 752,
+        "cores": 16,
+        "unverified": []
+      }
+    },
+    {
+      "source": "evaluation/signed_comparisons.c",
+      "off": {
+        "src": "evaluation/signed_comparisons.c",
+        "status": "match",
+        "detail": [],
+        "functions": 6,
+        "rows": 144,
+        "cycles": 14333,
+        "cores": 28,
+        "unverified": [
+          "EQZ",
+          "NEQZ",
+          "SRSH"
+        ]
+      },
+      "on": {
+        "src": "evaluation/signed_comparisons.c",
+        "status": "match",
+        "detail": [],
+        "functions": 6,
+        "rows": 96,
+        "cycles": 9227,
+        "cores": 23,
+        "unverified": [
+          "EQZ",
+          "NEQZ",
+          "SRSH"
+        ]
+      }
+    }
+  ],
+  "validation": {
+    "regressions": {
+      "passed": 19
+    },
+    "boundary": {
+      "match": 24,
+      "rejected": 15,
+      "mismatch": 0
+    },
+    "ir_fuzz": {
+      "seed1": {
+        "match": 249,
+        "rejected": 51,
+        "mismatch": 0
+      },
+      "seed7": {
+        "match": 251,
+        "rejected": 49,
+        "mismatch": 0
+      },
+      "rejection_reasons": {
+        "core_capacity": 89,
+        "mesh_placement": 11
+      }
+    },
+    "hardware_probes": {
+      "cases": 8,
+      "validation": "simulator roundtrip only; actual FPGA/RTL not run"
+    },
+    "rtpg": {
+      "match": 3472,
+      "rejected": 6528,
+      "mismatch": 0,
+      "error": 0
+    }
+  }
+}

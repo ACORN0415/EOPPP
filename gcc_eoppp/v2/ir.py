@@ -85,6 +85,11 @@ class Interpreter:
         blocks = {b["name"]: b for b in f["blocks"]}
         cur = f["entry"]
         while True:
+            if cur in f.get("traps", {}):
+                raise RuntimeError(f["traps"][cur])
+            self.steps += 1
+            if self.steps > self.max_steps:
+                raise RuntimeError("step limit")
             b = blocks[cur]
             for ins in b["instrs"]:
                 self.steps += 1

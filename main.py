@@ -30,6 +30,13 @@ V2_MODE = os.environ.get("EOPPP_V2", "auto")
 class LogWriter:
     def __init__(self, log_dir):
         os.makedirs(log_dir, exist_ok=True)
+        # A rejected compilation must never leave a previous successful artifact.
+        for name in ("total_program_z.mif", "total_program_y.mif", "symbols.json",
+                     "v2.log", "metrics.log"):
+            try:
+                os.unlink(os.path.join(log_dir, name))
+            except FileNotFoundError:
+                pass
         self.gimple_path = os.path.join(log_dir, "gimple_ir.log")
         self.checker_path = os.path.join(log_dir, "checker.log")
         self.generator_path = os.path.join(log_dir, "generator.log")
@@ -187,6 +194,11 @@ class EOPPPExtension(gcc.GimplePass):
                             and fname not in [t.decl.name for t in targets]):
                         targets.append(target_fun)
 
+        if not targets:
+            self.log.log_checker("(program)", False,
+                                 ["No entry functions called from main (main itself is not compiled)"])
+            return
+
         all_passed = V2_MODE != "force"
         if V2_MODE != "force":
             for target_fun in targets:
@@ -194,7 +206,10 @@ class EOPPPExtension(gcc.GimplePass):
                     all_passed = False
 
         if all_passed:
-            self.generator.write_all()
+            try:
+                self.generator.write_all()
+            except GenerationError as e:
+                self.log.log_checker("(program)", False, [f"Generation failed: {e}"])
         elif V2_MODE != "off":
             self._process_v2(targets)
 
@@ -216,6 +231,9 @@ class EOPPPExtension(gcc.GimplePass):
             t0 = time.perf_counter()
             try:
                 ir, library = lower_with_callees(fun, IGNORED_FUNCS)
+                if ir["params"]:
+                    raise V2Error("entry function parameters are not loaded from main; "
+                                  "use a parameterless entry wrapper (callee parameters are supported)")
                 ir = reuse_loads(inline_all(ir, library))
                 check_streams(ir)
                 functions.append(ir)
@@ -234,6 +252,19 @@ class EOPPPExtension(gcc.GimplePass):
                     lines.append(f"[v2] {f['name']}: GPC {f['gpc_start']}-{f['gpc_end']} "
                                  f"({f['rows']} rows), {f['cores_used']} cores, "
                                  f"unverified ops {f['unverified_ops']}")
+                    if f.get("allocation"):
+                        a = f["allocation"]
+                        lines.append(f"[v2] {f['name']}: registers {a['variables_before']} -> "
+                                     f"{a['registers_after']}, dead assignments {a['dead_assignments']}, "
+                                     f"range-proven comparisons {f['safe_comparisons']}")
+                    if f.get("optimization_fallback"):
+                        lines.append(f"[v2] {f['name']}: original allocation fallback: "
+                                     f"{f['optimization_fallback']}")
+                    if f.get("recursion"):
+                        r = f["recursion"]
+                        lines.append(f"[v2] {f['name']}: recursion depth {r['max_call_depth']}, "
+                                     f"{r['frames']} frames, {r['tail_calls']} tail-call sites, "
+                                     f"traps {f['traps']}")
                 lines.append(f"[v2] program: {sym['n_rows']} GPC rows, halt at GPC "
                              f"{sym['halt_gpc']}, backend {ms:.1f} ms")
             except V2Error as e:
@@ -290,6 +321,9 @@ class EOPPPExtension(gcc.GimplePass):
     # -----------------------------------------------------------------
     def _run_checker(self, fun):
         all_errors = self.checker.run(fun)
+        if fun.decl.arguments:
+            all_errors.append("Entry function parameters are not loaded from main; "
+                              "use a parameterless entry wrapper")
         return len(all_errors) == 0, all_errors
 
 

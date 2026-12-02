@@ -31,7 +31,8 @@ v1.0의 원칙은 **"생성한 MIF가 C 의미를 그대로 재현할 때만 받
 - 다중·중첩 루프
 - 루프 안 if, while, goto
 - 연쇄 산술
-- 비재귀 함수 호출: 하드웨어에 CALL/RETURN이 없으므로 인라이닝한다.
+- 비재귀 함수 호출은 인라이닝한다. 직접·상호 재귀는 정적 프레임과 반환 분기로 처리하고,
+  재귀 호출이 꼬리 위치이면 프레임을 재사용하는 반복으로 바꾼다.
 
 하드웨어에서 확인한 사실은 세 가지다.
 
@@ -42,7 +43,7 @@ v1.0의 원칙은 **"생성한 MIF가 C 의미를 그대로 재현할 때만 받
 나머지 동작(LXY가 A-bank 주소를 0으로 되돌리는지 등)은 가정이다. 2.0 명세가 나오면 `sim.py`를 먼저 고치고, 코드 생성을 그에 맞춘다.
 
 ```
-GIMPLE SSA ─ lower.py ─▶ IR ─ inline.py ─▶ 인라이닝된 IR ─ streams.py (S1–S4) ─▶ backend.py ─▶ program.py ─▶ MIF
+GIMPLE SSA ─ lower.py ─▶ IR ─ inline.py / recursion.py ─▶ 호출 변환된 IR ─ streams.py (S1–S4) ─▶ backend.py ─▶ program.py ─▶ MIF
 ```
 
 - **배열 (S1–S4)**: 배열마다 접근 지점은 하나여야 한다. 그 접근은 정확히 한 루프 안에 있어야 하고, 매 반복 실행되어야 한다. 인덱스는 0에서 시작해 접근 뒤에 1씩 증가하는 유도 변수여야 한다.
@@ -56,6 +57,7 @@ python3 v2_difftest.py                                  # 2.0 테스트 + 커널
 python3 v2_difftest.py --rtpg rtpg_eval/programs --quiet
 python3 v2_difftest.py eval_programs/boundary/*.c
 python3 v2_ir_fuzz.py 300 --seed 1                      # 랜덤 IR (시드 7도)
+python3 -m unittest discover -s . -p test_regressions.py -v  # 오류 재현 회귀 검사
 ```
 
 | 대상 | 일치 | 불일치 | 거부 |
@@ -65,8 +67,21 @@ python3 v2_ir_fuzz.py 300 --seed 1                      # 랜덤 IR (시드 7도
 | RTPG 10,000 (v1.0 통과 2,590) | 3,472 | 0 | 6,528 |
 | 랜덤 IR 600 (시드 2개) | 370 | 0 | 230 |
 
-- RTPG 거부 사유: float, struct/union/enum, 재귀, malloc, 간접 인덱스
+- 초기 평가 당시 RTPG 거부 사유: float, struct/union/enum, 재귀, malloc, 간접 인덱스
 - 랜덤 IR 거부 사유: 모두 코어 부족
+
+2026-10-29 정확성 보완 후 RTPG 10,000개는 **3,472개 일치 / 6,528개 거부 / 불일치 0**,
+랜덤 IR 600개(seed 1, 7)는 **469개 일치 / 131개 거부 / 불일치 0**이다.
+기본 차등 검사에 정수 비교 경계값 726개를 추가했고, 회귀 검사 9개도 통과했다.
+범위가 입증되지 않은 v2 순서 비교는 오버플로를 보정하며 `SRSH`, `EQZ`, `NEQZ`를 사용한다.
+값 범위로 감산이 안전함을 입증한 비교는 짧은 분기로 생성한다. 이 명령들의 FPGA 검증은 여전히 필요하다.
+상세 수정·검증 내용은 [실행 모델 문서](docs/EOPPP_v2_execution_model.md#42-정확성-보완-2026-10-29)를 참고한다.
+
+추가 최적화는 변수 생존 구간을 분석해 코어를 재사용하고 불필요한 대입을 제거한다.
+v2 커널은 정확성 보완 직후 대비 **43→31행, 1,148→752사이클, 최대 22→16코어**로 줄었다.
+최적화 전후 측정은 [evaluation/v2_optimization_results.json](evaluation/v2_optimization_results.json)에 있다.
+최적화 후 경계 프로그램은 **24개 일치 / 15개 거부**, 랜덤 IR 600개는
+**500개 일치 / 100개 거부 / 불일치 0**이며 회귀 검사 19개가 통과했다.
 
 ### 한계
 
@@ -96,7 +111,10 @@ EOPPP/
 │   └── v2/                    # 2.0 일반 경로
 │       ├── lower.py           #   GIMPLE SSA → IR (out-of-SSA, PHI 복사)
 │       ├── inline.py          #   비재귀 사용자 함수 인라이닝
+│       ├── recursion.py       #   직접·상호 재귀 프레임, 반환 위치 분기, 꼬리 재귀 반복 변환
 │       ├── streams.py         #   A-bank 스트림 조건 S1–S4 검사
+│       ├── optimize.py        #   생존 구간·간섭 그래프 기반 코어 재사용, 죽은 대입 제거
+│       ├── ranges.py          #   부호 있는 32비트 값 범위 분석, 안전한 단축 비교 선택
 │       ├── ir.py              #   IR 정의와 인터프리터
 │       ├── backend.py         #   마이크로 연산 선택, 행 스케줄링, 분기, 코어 배치(어닐링+중계)
 │       ├── program.py         #   함수들을 GPC 순서로 이어 MIF + symbols.json 생성
@@ -128,6 +146,11 @@ cd EOPPP
 
 `run.sh`는 `gcc -fplugin=./gcc-python-plugin/python.so -fplugin-arg-python-script=./main.py -O0 ...`를 실행한다. 컴파일은 **`-O0`**로 한다(GIMPLE에 소스 구조가 그대로 남아야 한다). 환경변수 `EOPPP_OUT_DIR`로 출력 폴더를 바꿀 수 있다(평가 스크립트의 병렬 실행용).
 
+스크립트는 실행 위치와 무관하게 동작하며, 소스 파일 경로도 받을 수 있다. 컴파일 실패·MIF 거부 시
+종료 코드는 1이다. 실패한 실행의 출력 폴더에는 이전 MIF·심볼을 남기지 않는다.
+진입 함수는 `main`에서 직접 호출하는 **매개변수 없는 함수**여야 한다. `main` 자체는 컴파일하지 않으며,
+진입 함수 안에서 호출하는 함수의 매개변수는 v2의 인라이닝 또는 재귀 프레임 변환으로 지원한다.
+
 환경변수 `EOPPP_V2`로 2.0 경로 사용 방식을 고른다.
 
 | 값 | 동작 |
@@ -140,6 +163,40 @@ cd EOPPP
 EOPPP_V2=force ./run.sh eoppp_v2_test.c
 ```
 
+v2 최적화는 기본으로 켜져 있다. `EOPPP_V2_OPT=off`로 끄면 직전 정확성 보완 경로와 비교할 수 있다.
+재사용 배치가 코어 용량·mesh 제약으로 실패하면 기존 배치를 자동으로 다시 시도한다.
+`symbols.json`의 `allocation`, `safe_comparisons`, `optimization_fallback`과 `v2.log`에서 확인할 수 있다.
+
+```bash
+python3 -m unittest discover -s evaluation -p 'test_*.py' -v
+EOPPP_V2_OPT=off python3 evaluation/v2_difftest.py --jobs 4
+python3 evaluation/hardware_smoke.py --out-dir /tmp/eoppp-hardware-smoke
+```
+
+마지막 명령은 FPGA/RTL에서 확인할 Z/Y MIF와 수동으로 지정한 기대값 8종을 만든다.
+생성 시 시뮬레이터로 검증하지만, 실제 FPGA 실행은 포함하지 않는다.
+
+재귀는 기본적으로 진입 함수 아래 **8단계 호출 깊이**까지 프레임을 만든다.
+재귀 호출 그래프 안의 일반 호출도 깊이에 포함된다. 꼬리 재귀는 프레임을 재사용하므로
+반복 횟수와 호출 깊이는 다르다. 깊이와 무관하게 126코어·mesh·프로그램 메모리 제약은 적용된다.
+
+```bash
+python3 evaluation/v2_difftest.py gcc_eoppp/eoppp_v2_recursion.c --jobs 1
+EOPPP_RECURSION_DEPTH=12 EOPPP_V2=force ./run.sh my_recursive_kernel.c
+```
+
+`EOPPP_RECURSION_DEPTH`는 1~64로 설정한다. 큰 값은 코드·코어 사용량을 늘려 컴파일이
+거부될 수 있다. 실행 중 설정 깊이를 넘으면 오류 GPC에 머물며, 시뮬레이터는
+`stack_overflow`를 보고하고 정상 반환값을 기록하지 않는다. 차등 검사는 이를
+`resource_limit`으로 구분하고 종료 코드 1을 반환한다.
+배열 스트림·32비트 정수·연산 제약은 재귀에서도 동일하다. 예를 들어 일반적인
+`n * factorial(n-1)`은 변수×변수 곱셈 제약 때문에 여전히 지원하지 않는다.
+
+재귀 추가 후 RTPG 10,000개는 **3,506개 일치 / 6,275개 컴파일 거부 / 219개 실행 깊이 초과**,
+불일치·예상 밖 실행 오류는 0이다. 깊이 초과가 있어 평가 명령의 종료 코드는 1이다.
+기존 3,472개보다 34개를 추가로 정확히 실행한다. 재귀 C 예제 5함수와 IR 경계 검사는
+[evaluation/test_recursion.py](evaluation/test_recursion.py)에 포함돼 있다.
+
 ### 출력 (`eflow_out/`)
 
 | 파일 | 내용 |
@@ -150,7 +207,7 @@ EOPPP_V2=force ./run.sh eoppp_v2_test.c
 | `checker.log` | 함수별 PASS/FAIL과 위반 사유 (체커 + 생성 단계) |
 | `generator.log` | feature, 레지스터 맵, 반환값 위치 |
 | `metrics.log` | 정량 지표 (아래 참고) |
-| `v2.log` | (2.0) 함수별 처리 결과, GPC 범위·코어 수, 인라이닝 후 IR(JSON) |
+| `v2.log` | (2.0) 함수별 처리 결과, GPC 범위·코어 수, 호출 변환 후 IR(JSON), 재귀 깊이·프레임 정보 |
 | `symbols.json` | (2.0) 함수별 GPC 범위, 반환값·배열의 코어 위치, 사용 코어 수, 정지 GPC |
 
 ---
@@ -243,7 +300,7 @@ RTPG의 v1.0 라벨(`rtpg_label_v1.py`)은 기능 태그에 두 구조 조건(�
 
 **v2.0 / 하드웨어 확인 필요** (✓ = `2.0` 브랜치에서 가정 모델로 구현)
 
-- 함수 호출·반환값 전달 (CALL/RETURN) — ✓ 인라이닝으로 대체 (재귀는 거부)
+- 함수 호출·반환값 전달 (CALL/RETURN) — ✓ 비재귀 인라이닝, 재귀 프레임·반환 분기, 꼬리 재귀 반복 변환
 - 부동소수점 (FP32 core cascading)
 - 루프 안 if(조건부 선택), 다중·중첩 루프(GPC 슬롯 간 분기) — ✓
 - 다른 코어 값을 피연산자로 쓰는 곱셈·시프트 (이웃 배치 필요)

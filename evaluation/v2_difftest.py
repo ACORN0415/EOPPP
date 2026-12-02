@@ -20,6 +20,7 @@ import os
 import subprocess
 import sys
 import tempfile
+from pathlib import Path
 from concurrent.futures import ProcessPoolExecutor
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -31,18 +32,22 @@ PLUGIN = os.path.join(ROOT, "gcc-python-plugin", "python.so")
 MAIN = os.path.join(ROOT, "main.py")
 DEFAULT = [os.path.join(ROOT, "gcc_eoppp", f)
            for f in ("eoppp_v2_test.c", "eoppp_v2_kernels.c")]
+DEFAULT.append(os.path.join(ROOT, "evaluation", "signed_comparisons.c"))
+DEFAULT.append(os.path.join(ROOT, "gcc_eoppp", "eoppp_v2_recursion.c"))
 
 
 def compile_v2(src, out):
     env = dict(os.environ, EOPPP_OUT_DIR=out, EOPPP_V2="force",
                PYTHONPATH=os.path.join(ROOT, "gcc_eoppp"), PYTHONIOENCODING="utf-8")
-    subprocess.run(["gcc", f"-fplugin={PLUGIN}", f"-fplugin-arg-python-script={MAIN}", "-O0",
+    proc = subprocess.run(["gcc", f"-fplugin={PLUGIN}", f"-fplugin-arg-python-script={MAIN}", "-O0",
                     src, "-c", "-o", "/dev/null"], env=env, cwd=ROOT,
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
+                   stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=300)
+    if proc.returncode:
+        raise RuntimeError(f"GCC/plugin failed ({proc.returncode}): {proc.stderr[-1000:]}")
     log = os.path.join(out, "v2.log")
     if not os.path.exists(log):
-        return None, ["plugin produced no v2.log (crash?)"]
-    text = open(log, encoding="utf-8").read()
+        raise RuntimeError("plugin produced no v2.log")
+    text = Path(log).read_text(encoding="utf-8")
     irs = [json.loads(l) for l in text.split("# IR (after inlining)\n", 1)[-1].splitlines() if l.strip()]
     fails = [l for l in text.splitlines() if "FAIL" in l]
     if fails or not os.path.exists(os.path.join(out, "total_program_z.mif")):
@@ -65,14 +70,17 @@ def native(src, irs, work):
                          f'printf("@@arr {a} %d\\n", (int){a}[k]);')
         lines.append("  }")
     lines += ["  return 0;", "}"]
-    open(harness, "w").write("\n".join(lines) + "\n")
+    Path(harness).write_text("\n".join(lines) + "\n", encoding="utf-8")
     exe = os.path.join(work, "harness")
     r = subprocess.run(["gcc", "-O0", "-w", "-o", exe, harness], capture_output=True, text=True)
     if r.returncode:
         raise RuntimeError(f"native build failed: {r.stderr[:300]}")
     res = {}
     for ir in irs:
-        out = subprocess.run([exe, ir["name"]], capture_output=True, text=True, timeout=10).stdout
+        proc = subprocess.run([exe, ir["name"]], capture_output=True, text=True, timeout=10)
+        if proc.returncode:
+            raise RuntimeError(f"native execution failed ({proc.returncode}): {ir['name']}")
+        out = proc.stdout
         ret, arrays = None, {}
         for l in out.splitlines():
             if l.startswith("@@ret "):
@@ -81,6 +89,8 @@ def native(src, irs, work):
                 _, a, v = l.split()
                 arrays.setdefault(a, []).append(int(v))
         has_ret = any(b["term"]["kind"] == "ret" and b["term"].get("val") for b in ir["blocks"])
+        if ret is None:
+            raise RuntimeError(f"native execution produced no result: {ir['name']}")
         res[ir["name"]] = {"return": ret if has_ret else None, "arrays": arrays}
     return res
 
@@ -95,15 +105,22 @@ def interp(irs):
     return res
 
 
-def check_file(src):
+def _check_file(src):
     with tempfile.TemporaryDirectory() as work:
         out = os.path.join(work, "out")
         irs, fails = compile_v2(os.path.abspath(src), out)
         if irs is None:
             return {"src": src, "status": "rejected", "detail": fails[:3]}
+        m, sym, status, res = run_dir(out)
+        if status == "stack_overflow":
+            if m.warnings:
+                return {"src": src, "status": "error",
+                        "detail": [f"sim warnings before stack overflow: {m.warnings[:2]}"]}
+            return {"src": src, "status": "resource_limit",
+                    "detail": ["runtime stack_overflow: configured EOPPP_RECURSION_DEPTH exceeded"],
+                    "cycles": m.cycles, "rows": sym["n_rows"]}
         ref = native(os.path.abspath(src), irs, work)
         itp = interp(irs)
-        m, sym, status, res = run_dir(out)
         problems = []
         if status != "halt":
             problems.append(f"sim status {status}")
@@ -119,7 +136,7 @@ def check_file(src):
                     problems.append(f"{n}: {stage} return {got['return']} != native {ref[n]['return']}")
                 for a, vals in ref[n]["arrays"].items():
                     g = got["arrays"].get(a)
-                    if g is None and stage == "sim":
+                    if g is None and stage == "sim" and sym_array_dir(sym, n, a) == "in":
                         continue                              # 입력 배열은 시뮬레이터가 보고하지 않음
                     if list(g or [])[:len(vals)] != vals:
                         problems.append(f"{n}: {stage} array {a} {list(g or [])[:8]}... "
@@ -129,6 +146,17 @@ def check_file(src):
                 "functions": len(funcs), "rows": sym["n_rows"], "cycles": m.cycles,
                 "cores": max(f["cores_used"] for f in funcs),
                 "unverified": sorted({u for f in funcs for u in f["unverified_ops"]})}
+
+
+def sym_array_dir(sym, function, array):
+    return next(f for f in sym["functions"] if f["name"] == function).get("arrays", {}).get(array, {}).get("dir")
+
+
+def check_file(src):
+    try:
+        return _check_file(src)
+    except Exception as e:
+        return {"src": src, "status": "error", "detail": [f"{type(e).__name__}: {e}"]}
 
 
 def main():
@@ -152,10 +180,10 @@ def main():
                 key = r["detail"][0].split("FAIL", 1)[-1].strip()[:70] if r["detail"] else "?"
                 key = key.split(": ", 1)[-1] if ": " in key else key
                 reasons[key] = reasons.get(key, 0) + 1
-            if not a.quiet or r["status"] == "mismatch":
+            if not a.quiet or r["status"] in ("mismatch", "error", "resource_limit"):
                 extra = (f" funcs={r['functions']} rows={r['rows']} cycles={r['cycles']} "
                          f"max_cores={r['cores']} unverified={r['unverified']}"
-                         if r["status"] != "rejected" else "")
+                         if r["status"] in ("match", "mismatch") else "")
                 print(f"[{r['status']}] {os.path.basename(r['src'])}{extra}")
                 for d in r["detail"]:
                     print(f"    {d}")
@@ -164,7 +192,8 @@ def main():
         print("rejection reasons (top):")
         for k, v in sorted(reasons.items(), key=lambda kv: -kv[1])[:12]:
             print(f"  {v:6d}  {k}")
+    return int(bool(counts.get("mismatch") or counts.get("error") or counts.get("resource_limit") or not files))
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

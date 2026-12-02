@@ -11,10 +11,10 @@ import json
 import os
 
 try:
-    from .backend import FunctionBackend, OP, HOLD
+    from .backend import FunctionBackend, PlacementError, OP, HOLD
     from .ir import wrap32
 except ImportError:
-    from backend import FunctionBackend, OP, HOLD
+    from backend import FunctionBackend, PlacementError, OP, HOLD
     from ir import wrap32
 
 
@@ -52,9 +52,21 @@ def compile_functions(functions, base_gpc=0):
     words, syms, g = {}, [], base_gpc
     for fn in map(unify_returns, functions):
         be = FunctionBackend(fn, g, exit_gpc_fn=lambda end: end + 1)
-        rows = be.compile()
+        fallback = None
+        try:
+            rows = be.compile()
+        except PlacementError as e:
+            if not be.optimize:
+                raise
+            # Reuse can increase communication fan-out. Preserve programs
+            # supported by the original allocation if the new placement fails.
+            fallback = str(e)
+            be = FunctionBackend(fn, g, exit_gpc_fn=lambda end: end + 1, optimize=False)
+            rows = be.compile()
         words.update(be.emit_words(rows))
         sym = be.symbols()
+        if fallback is not None:
+            sym["optimization_fallback"] = fallback
         syms.append(sym)
         g = sym["gpc_end"] + 1
     return words, syms, g

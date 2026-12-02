@@ -218,6 +218,8 @@ class Lowerer:
         if isinstance(s, gcc.GimpleCall):
             name = s.fndecl.name if s.fndecl else None
             if name in self.ignored:
+                if s.lhs is not None:
+                    self.fail(s, "return value of an ignored external call is not supported")
                 return
             if name is None or getattr(s.fndecl, "function", None) is None:
                 self.fail(s, "call to a function without a body")
