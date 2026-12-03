@@ -1,0 +1,59 @@
+filename,v1,stage,first_reason
+cl_assoc.c,pass,,
+cl_carried.c,pass,,
+cl_cast_u.c,pass,,
+cl_cmp_self.c,pass,,
+cl_cmpv.c,reject,checker,Unsupported operation: <class 'gcc.GtExpr'> (no Z-code mapping)
+cl_comma.c,pass,,
+cl_constarr.c,pass,,
+cl_constarr_i.c,reject,checker,Unsupported operation: <class 'gcc.TruncModExpr'> (no Z-code mapping)
+cl_constg.c,pass,,
+cl_dbl_neg.c,pass,,
+cl_down.c,reject,gen,Generation failed: Array index 'A[i]' is not the loop counter (A-bank access is sequential)
+cl_eqself.c,reject,gen,Generation failed: Constant assignment 'B[i] = 1' inside the loop (only initial values are loaded)
+cl_forever.c,reject,gen,"Generation failed: Code before the loop is not compile-time constant: '.MEM_3 = PHI <.MEM_7(D)(2), .MEM_8(5)>'"
+cl_gread.c,reject,gen,Generation failed: 'B[i]' copies a value computed earlier in the same iteration that cannot be expanded into one cycle
+cl_gread2.c,reject,gen,Generation failed: 'B[i]' copies a value computed earlier in the same iteration that cannot be expanded into one cycle
+cl_gtcount.c,reject,gen,Generation failed: Array index 'A[i]' is not the loop counter (A-bank access is sequential)
+cl_imi.c,reject,gen,Generation failed: Constant assignment 'B[i] = 0' inside the loop (only initial values are loaded)
+cl_imul0.c,reject,gen,Generation failed: Constant assignment 'B[i] = 0' inside the loop (only initial values are loaded)
+cl_lconst.c,pass,,
+cl_le.c,pass,,
+cl_mul2.c,reject,gen,Generation failed: 'B[i]' copies a value computed earlier in the same iteration that cannot be expanded into one cycle
+cl_name_la.c,reject,gen,Generation failed: 'y8[i] = ssa_24 >> 31': non-summation op must update its own core with a constant operand
+cl_name_zz.c,pass,,
+cl_ne.c,pass,,
+cl_negi.c,reject,gen,Generation failed: 'B[i]' copies a value computed earlier in the same iteration that cannot be expanded into one cycle
+cl_post_ret.c,reject,gen,Generation failed: Return value 'v0' is modified after the loop: 'v0_8 = v0_4 + 1;'
+cl_preif.c,pass,,
+cl_preloopfold.c,pass,,
+cl_rev.c,reject,gen,Generation failed: Array index 'B[ssa_2]' is not the loop counter (A-bank access is sequential)
+cl_sconst.c,reject,gen,Generation failed: 'B[i]' copies a value computed earlier in the same iteration that cannot be expanded into one cycle
+cl_shl.c,reject,gen,Generation failed: 'B[i]' copies a value computed earlier in the same iteration that cannot be expanded into one cycle
+cl_shortc.c,pass,,
+cl_sizeofa.c,reject,gen,Generation failed: Constant assignment 'B[i] = 40' inside the loop (only initial values are loaded)
+cl_step2.c,reject,gen,Generation failed: Array index 'A[i]' is not the loop counter (A-bank access is sequential)
+cl_tern.c,reject,checker,Unsupported operation: <class 'gcc.NeExpr'> (no Z-code mapping)
+cl_tmp.c,pass,,
+cl_two_arr.c,reject,gen,Generation failed: Array 'A' is both read and written (in-place update not supported)
+cl_ubound.c,reject,gen,Generation failed: 'A[i_3] = _1;' after exit condition 'if (i.0_2 <= 9)' changes an observable result (the whole body also runs in the exit cycle)
+cl_vv_v.c,reject,gen,Generation failed: 'B[i]' copies a value computed earlier in the same iteration that cannot be expanded into one cycle
+cl_xpx.c,reject,gen,Generation failed: 'B[i]' copies a value computed earlier in the same iteration that cannot be expanded into one cycle
+cx_bitnot.c,reject,checker,Unsupported operation: <class 'gcc.BitNotExpr'> (no Z-code mapping)
+cx_boolnot.c,reject,checker,Unsupported operation: <class 'gcc.EqExpr'> (no Z-code mapping)
+cx_dead_pointer.c,pass,,
+cx_dead_struct.c,reject,gen,Generation failed: Code before the loop is not compile-time constant: 's ={v} {CLOBBER};'
+cx_global_array.c,reject,checker,Write conflict: global array 'a' fixed index [0]
+cx_global_dead.c,pass,,
+cx_global_live.c,reject,gen,Generation failed: 's' reads a value computed earlier in the same iteration that cannot be expanded into one cycle
+cx_goto.c,reject,pre,Unsupported control flow: goto detected in source
+cx_invalid.c,error,crash,rc=1
+cx_line.c,pass,,
+cx_local_array.c,reject,gen,Generation failed: Code before the loop is not compile-time constant: 'a[0] = 3;'
+cx_local_volatile.c,reject,gen,Generation failed: Code before the loop is not compile-time constant: 'x ={v} 3;'
+cx_multidim.c,reject,gen,Generation failed: Code before the loop is not compile-time constant: 'a[0][0] = 3;'
+cx_negate.c,reject,gen,Generation failed: Code before the loop is not compile-time constant: '_2 = -x_1(D);'
+cx_static_scalar.c,reject,checker,Write conflict: global variable 'x'
+cx_union_array.c,reject,gen,Generation failed: Code before the loop is not compile-time constant: 'a[0].x = 3;'
+cx_union_read.c,reject,gen,Generation failed: Code before the loop is not compile-time constant: '_2 = g.x;'
+cx_unsigned_wrap.c,pass,,

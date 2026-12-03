@@ -4,7 +4,7 @@ import re
 import copy
 
 # ★ v9: Z/Y 코드 자동 매핑 모듈
-from checker import natural_loops
+from checker import natural_loops, is_clobber
 from eoppp_zcode import (
     ZOp, ZCtrl, decide_ctrl_bits,
     make_z16 as zcode_make_z16,
@@ -152,11 +152,31 @@ class EFlowGenerator:
                 test = {">": lambda a: a > bound, ">=": lambda a: a >= bound,
                         "<": lambda a: a < bound, "<=": lambda a: a <= bound,
                         "==": lambda a: a == bound, "!=": lambda a: a != bound}[op]
-                n, v = 0, init
-                while test(v) != exit_true and n < 10_000_000:
-                    n, v = n + 1, v + step
-                return n
+                return self._first_exit(init, step, bound, test, exit_true, op)
         return None
+
+    @staticmethod
+    def _first_exit(init, step, bound, test, exit_true, op, limit=1 << 40):
+        """카운터 v = init + n*step 에서 처음으로 루프를 빠져나가는 n (빠져나가지 않으면 None).
+        순서 비교(<, <=, >, >=)는 n 에 대해 단조이므로 지수·이분 탐색, ==/!= 는 직접 푼다.
+        (이전 구현은 1,000만 회에서 멈춰 그보다 긴 루프의 반복 수를 1,000만으로 잘못 보고했다.)"""
+        exits = lambda n: test(init + n * step) == exit_true
+        if exits(0):
+            return 0
+        if op in ("==", "!="):
+            if exits(1):
+                return 1
+            q, r = divmod(bound - init, step)     # v == bound 가 되는 유일한 n
+            return q if r == 0 and q > 0 and exits(q) else None
+        lo, hi = 0, 1
+        while not exits(hi):
+            lo, hi = hi, hi * 2
+            if hi > limit:
+                return None
+        while hi - lo > 1:
+            mid = (lo + hi) // 2
+            lo, hi = (lo, mid) if exits(mid) else (mid, hi)
+        return hi
 
     def _phi_bases(self):
         """루프 헤더 PHI로 반복 사이를 이어지는 변수 이름들."""
@@ -341,7 +361,7 @@ class EFlowGenerator:
             if bb.index not in self._post_bbs:
                 continue
             for s in bb.gimple:
-                if not isinstance(s, gcc.GimpleAssign):
+                if not isinstance(s, gcc.GimpleAssign) or is_clobber(s):
                     continue
                 if not isinstance(s.lhs, gcc.SsaName):
                     raise GenerationError(f"Memory write after the loop: '{s}'")

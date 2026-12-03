@@ -16,6 +16,7 @@ if current_dir not in sys.path:
 
 from checker import EOPPPChecker
 from generator import EFlowGenerator, GenerationError
+from prechecker import precheck
 
 
 # =========================================================================
@@ -131,6 +132,20 @@ class LogWriter:
 # =========================================================================
 # GCC Plugin 메인 클래스
 # =========================================================================
+def _main_input_file(main_fun):
+    """번역 단위의 실제 입력 파일. #line 이 있으면 decl 위치는 가상 경로라 쓸 수 없으므로
+    cc1 명령줄에서 존재하는 .c/.i 입력을 찾는다 (없으면 decl 위치)."""
+    try:
+        argv = open('/proc/self/cmdline', 'rb').read().split(b'\0')
+        for a in argv[1:]:
+            a = a.decode(errors='replace')
+            if a.endswith(('.c', '.i')) and not a.startswith('-') and os.path.isfile(a):
+                return a
+    except OSError:
+        pass
+    return main_fun.decl.location.file
+
+
 IGNORED_FUNCS = [
     'printf', '__printf_chk', 'clock', 'time', 'fprintf'
 ]
@@ -166,6 +181,13 @@ class EOPPPExtension(gcc.GimplePass):
     # -----------------------------------------------------------------
     def _process_main(self, main_fun):
         if not getattr(main_fun, 'cfg', None):
+            return
+
+        # 소스 텍스트 사전 검사 (goto, 선언 수): GIMPLE 에서는 goto 가 일반 분기가 되고
+        # 선언 수가 SSA 이름 수로 바뀌므로 v1.0 은 이를 소스에서 센다. 평가 스크립트와 같은 경로.
+        pre_ok, pre_errors = precheck(_main_input_file(main_fun))
+        if not pre_ok:
+            self.log.log_checker("<source>", False, pre_errors)
             return
 
         # 원래 방식: BB 루프 안에서 즉시 처리

@@ -1,0 +1,18 @@
+int test_func(void) {
+    int la[4];
+    int v0 = 51;
+    int v1 = 75;
+    int v2 = 3;
+    int v3 = 45;
+    int v4 = 27;
+    int v5 = 24;
+    int v6 = 69;
+    int v7 = 91;
+    int i;
+    for (i = 0; i < 14; i++) {
+        la[0] = i;
+        v5 = v5 + v1;
+    }
+    return v0;
+}
+int main(void) { return test_func(); }

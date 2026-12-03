@@ -8,6 +8,87 @@ class BaseChecker:
     def report(self, message):
         self.errors.append(message)
 
+# --- 공통 도우미 ---
+def is_clobber(stmt):
+    """스코프 끝 수명 표식 'x ={v} {CLOBBER}'. 값을 쓰지 않는 GIMPLE 산물이므로 검사에서 제외한다."""
+    if not isinstance(stmt, gcc.GimpleAssign) or len(stmt.rhs) != 1:
+        return False
+    op = stmt.rhs[0]
+    return isinstance(op, gcc.Constructor) and "CLOBBER" in str(op)
+
+
+def is_global_decl(fun, decl):
+    """전역(또는 정적 수명) 변수인가. 이 플러그인의 VarDecl 에는 context 속성이 없으므로
+    함수의 local_decls 소속과 TREE_STATIC 으로 판단한다 (지역 static 은 전역과 같이 메모리에 산다)."""
+    if not isinstance(decl, gcc.VarDecl):
+        return False
+    if getattr(decl, "static", False):
+        return True
+    return not any(decl is d for d in (getattr(fun, "local_decls", None) or []))
+
+
+def _base_decl(op, depth=0):
+    """접근식의 바탕 변수 (a, a[i], a.f, a[i].f[j] → a)."""
+    while depth < 16 and op is not None:
+        if isinstance(op, (gcc.VarDecl, gcc.ParmDecl)):
+            return op
+        nxt = None
+        if isinstance(op, gcc.ArrayRef):
+            nxt = op.array
+        elif isinstance(op, gcc.ComponentRef):
+            nxt = op.target
+        elif isinstance(op, gcc.AddrExpr):
+            nxt = op.operand
+        op, depth = nxt, depth + 1
+    return None
+
+
+def referenced_decls(fun):
+    """함수 문장(대입·조건·반환·호출 인자)이 참조하는 변수들. CLOBBER 는 참조로 치지 않는다."""
+    out = []
+    if not getattr(fun, 'cfg', None):
+        return out
+    for bb in fun.cfg.basic_blocks:
+        for s in (bb.gimple or []):
+            if is_clobber(s):
+                continue
+            ops = []
+            if isinstance(s, gcc.GimpleAssign):
+                ops = [s.lhs] + list(s.rhs)
+            elif isinstance(s, gcc.GimpleCond):
+                ops = [s.lhs, s.rhs]
+            elif isinstance(s, gcc.GimpleReturn):
+                ops = [s.retval]
+            elif isinstance(s, gcc.GimpleCall):
+                ops = [s.lhs] + list(s.args or [])
+            for op in ops:
+                d = _base_decl(op)
+                if d is not None and not any(d is x for x in out):
+                    out.append(d)
+    return out
+
+
+UNSUPPORTED_TYPES = (gcc.RealType, gcc.PointerType, gcc.RecordType, gcc.UnionType,
+                     gcc.EnumeralType)
+
+
+def type_violation(t):
+    """지원하지 않는 값 타입이면 메시지, 아니면 None."""
+    if t is None:
+        return None
+    if isinstance(t, gcc.RealType) or str(t) in ('float', 'double'):
+        return f"Unsupported type: {t} (float/double)"
+    if isinstance(t, gcc.PointerType):
+        return f"Unsupported type: pointer to {t.dereference}"
+    if isinstance(t, gcc.UnionType):
+        return "Unsupported type: union"
+    if isinstance(t, gcc.RecordType):
+        return "Unsupported type: struct"
+    if isinstance(t, gcc.EnumeralType):
+        return "Unsupported type: enum"
+    return None
+
+
 # --- 개별 체커 구현 ---
 
 # [수정 1] OpcodeChecker: BitAnd, BitIor, BitXor 제거 (하드웨어 미지원)
@@ -45,8 +126,25 @@ class OpcodeChecker(BaseChecker):
         snake = _re.sub(r"(?<!^)(?=[A-Z])", "_", s).lower()
         return snake
 
+    # 피연산자 1개짜리 대입에서 허용하는 식 (복사·형 변환·부호 반전·메모리 접근)
+    SUPPORTED_UNARY = {"ssa_name", "var_decl", "parm_decl", "integer_cst", "nop_expr",
+                       "convert_expr", "negate_expr", "mem_ref", "component_ref",
+                       "array_ref", "addr_expr"}
+
     def check(self, stmt):
         if isinstance(stmt, gcc.GimpleAssign):
+            if is_clobber(stmt):
+                return
+            if len(stmt.rhs) == 1 and \
+                    self._exprcode_name(stmt.exprcode) not in self.SUPPORTED_UNARY:
+                if isinstance(stmt.rhs[0], gcc.RealCst):
+                    self.report("Unsupported type: floating-point constant")
+                else:
+                    self.report(
+                        f"Unsupported operation: {stmt.exprcode} "
+                        f"(no Z-code mapping)"
+                    )
+                return
             if len(stmt.rhs) == 2:
                 # exprcode 타입 완전일치 우선, 실패 시 정규화 이름 완전일치
                 is_supported = stmt.exprcode in self.supported_codes
@@ -176,43 +274,24 @@ def natural_loops(fun):
 # [수정 3] TypeChecker: pointer, struct, union, enum 감지 추가
 class TypeChecker(BaseChecker):
     def check(self, stmt):
-        if not hasattr(stmt, 'lhs') or stmt.lhs is None:
+        """대입문 좌변의 값 타입 (ArrayType 은 A-bank, IntegerType 은 지원)."""
+        if not hasattr(stmt, 'lhs') or stmt.lhs is None or is_clobber(stmt):
             return
+        msg = type_violation(stmt.lhs.type)
+        if msg:
+            self.report(msg)
 
-        t = stmt.lhs.type
-        if t is None:
-            return
-
-        type_str = str(t)
-        type_name = type(t).__name__
-
-        # 부동소수점 타입
-        if isinstance(t, gcc.RealType):
-            self.report(f"Unsupported type: {type_str} (float/double)")
-            return
-
-        # 문자열 표현으로도 추가 검사
-        if type_str in ('float', 'double'):
-            self.report(f"Unsupported type: {type_str}")
-            return
-
-        # 포인터 타입
-        if isinstance(t, gcc.PointerType):
-            self.report(f"Unsupported type: pointer to {t.dereference}")
-            return
-
-        # 구조체 타입
-        if isinstance(t, gcc.RecordType):
-            self.report(f"Unsupported type: struct/union")
-            return
-
-        # 열거형 타입
-        if isinstance(t, gcc.EnumeralType):
-            self.report(f"Unsupported type: enum")
-            return
-
-        # ArrayType은 A-bank를 통해 지원되므로 허용
-        # IntegerType은 지원
+    def check_locals(self, fun):
+        """문장에서 참조되는 지역 변수의 선언 타입. 필드·원소 대입(u.x = 3)은 좌변이 int 라서
+        대입문 검사만으로는 지역 struct/union 변수를 놓친다. 쓰이지 않는 선언(죽은 분기 안 포함)은
+        검사하지 않는다 — 수정 전 v1 과 같은 범위."""
+        used = referenced_decls(fun)
+        for d in (getattr(fun, 'local_decls', None) or []):
+            if not any(d is u for u in used):
+                continue
+            msg = type_violation(getattr(d, 'type', None))
+            if msg:
+                self.report(f"{msg} (local '{d.name}')")
 
     def check_return(self, fun):
         """함수 반환 타입 검사. 대입문 좌변만 보면 'return g_struct;' 같은
@@ -221,11 +300,7 @@ class TypeChecker(BaseChecker):
         rtype = getattr(ftype, 'type', None)
         if rtype is None or isinstance(rtype, gcc.VoidType):
             return
-        bad = (gcc.RealType, gcc.PointerType, gcc.RecordType, gcc.EnumeralType)
-        union_t = getattr(gcc, 'UnionType', None)
-        if union_t is not None:
-            bad = bad + (union_t,)
-        if isinstance(rtype, bad):
+        if isinstance(rtype, UNSUPPORTED_TYPES):
             self.report(f"Unsupported type: return type {rtype}")
 
 
@@ -360,27 +435,22 @@ class ConflictChecker(BaseChecker):
             if not bb.gimple:
                 continue
             for stmt in bb.gimple:
-                if isinstance(stmt, gcc.GimpleAssign) and stmt.lhs:
+                if isinstance(stmt, gcc.GimpleAssign) and stmt.lhs \
+                        and not is_clobber(stmt):
                     lhs = stmt.lhs
-                    if isinstance(lhs, gcc.VarDecl) and \
-                       (getattr(lhs, 'context', None) is None):
+                    if is_global_decl(fun, lhs):
                         self.report(
                             f"Write conflict: global variable '{lhs.name}'"
                         )
                     elif isinstance(lhs, gcc.ArrayRef):
-                        try:
-                            base = lhs.operand(0)
-                            index = lhs.operand(1)
-                            if isinstance(base, gcc.VarDecl) and \
-                               (getattr(base, 'context', None) is None):
-                                if isinstance(index, gcc.IntegerCst):
-                                    self.report(
-                                        f"Write conflict: global array "
-                                        f"'{base.name}' fixed index "
-                                        f"[{index.constant}]"
-                                    )
-                        except Exception:
-                            pass
+                        base, index = lhs.array, lhs.index
+                        if is_global_decl(fun, base) and \
+                                isinstance(index, gcc.IntegerCst):
+                            self.report(
+                                f"Write conflict: global array "
+                                f"'{base.name}' fixed index "
+                                f"[{index.constant}]"
+                            )
 
 
 # --- 통합 검증 마스터 클래스 ---
@@ -409,6 +479,7 @@ class EOPPPChecker:
         self.checkers['ctrl'].check(fun)
         self.checkers['conflict'].check(fun)
         self.checkers['type'].check_return(fun)
+        self.checkers['type'].check_locals(fun)
 
         # 3. 문장 레벨 체크
         if fun.cfg:
