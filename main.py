@@ -222,6 +222,7 @@ class EOPPPExtension(gcc.GimplePass):
         from v2.lower import lower_with_callees
         from v2.inline import inline_all
         from v2.streams import check_streams, reuse_loads
+        from v2.propagate import maybe_propagate
         from v2.program import compile_program
 
         v2_log = os.path.join(log_dir, "v2.log")
@@ -235,6 +236,7 @@ class EOPPPExtension(gcc.GimplePass):
                     raise V2Error("entry function parameters are not loaded from main; "
                                   "use a parameterless entry wrapper (callee parameters are supported)")
                 ir = reuse_loads(inline_all(ir, library))
+                ir = maybe_propagate(ir)              # EOPPP_V2_PROPAGATE=1 (기본 꺼짐)
                 check_streams(ir)
                 functions.append(ir)
                 lines.append(f"[v2] {name}: lowered ({len(ir['blocks'])} blocks, "
@@ -331,4 +333,6 @@ class EOPPPExtension(gcc.GimplePass):
 # 플러그인 등록
 # =========================================================================
 ps = EOPPPExtension()
-ps.register_after('ssa')
+# EOPPP_V2_GIMPLE_PASS: 실험용 — 플러그인을 붙일 GCC 패스 (기본 'ssa', -O0 경로 그대로)
+_after = os.environ.get('EOPPP_V2_GIMPLE_PASS', 'ssa').split(':')   # '이름' 또는 '이름:몇째'
+ps.register_after(_after[0], *[int(x) for x in _after[1:2]])

@@ -11,6 +11,8 @@ lower.py — GIMPLE SSA (gcc-python-plugin) → 2.0 IR.  GCC 플러그인 안에
   타입     32비트 부호 정수만 (2.0 일반 경로). 64비트/부호 없는/포인터/실수는 거부.
 """
 
+import os
+
 import gcc
 
 try:
@@ -26,8 +28,35 @@ CMP = {"GtExpr": ">", "GeExpr": ">=", "LtExpr": "<", "LeExpr": "<=",
 SKIP = (gcc.GimpleLabel, gcc.GimpleNop, gcc.GimplePredict)
 
 
+# 실험용 정책 플래그 (기본 꺼짐 — 기존 거부 규칙 그대로)
+#   EOPPP_V2_ENUM_AS_INT=1     4바이트 enum 값을 32비트 int 로 받는다. 부호 없는 enum(값이 모두 ≥ 0)
+#                              끼리의 크기 비교는 GCC 가 unsigned 로 비교하므로 거부(==, != 만 허용).
+#   EOPPP_V2_PROMOTE_LOCALS=1  -O0 에서 주소가 쓰여 메모리에 남은 지역 int 변수를 IR 변수로 올린다.
+#                              주소는 '&v' 를 받은 SSA 포인터의 '*p' 역참조로만 쓰여야 한다 (포인터를
+#                              복사·저장·전달·비교·산술하면 기존처럼 포인터 타입으로 거부된다).
+def _flag(name):
+    return os.environ.get(name, "0").lower() in ("1", "on", "yes", "true")
+
+
+ENUM_AS_INT = _flag("EOPPP_V2_ENUM_AS_INT")
+PROMOTE_LOCALS = _flag("EOPPP_V2_PROMOTE_LOCALS")
+
+
+def _enum32(t):
+    if not (ENUM_AS_INT and isinstance(t, gcc.EnumeralType)):
+        return False
+    try:
+        return t.sizeof == 4
+    except TypeError:
+        return False
+
+
+def _enum_unsigned(t):
+    return isinstance(t, gcc.EnumeralType) and all(int(v.constant) >= 0 for _, v in t.values)
+
+
 def _int32(t):
-    return (isinstance(t, gcc.IntegerType) and t.precision == 32 and not t.unsigned)
+    return (isinstance(t, gcc.IntegerType) and t.precision == 32 and not t.unsigned) or _enum32(t)
 
 
 def _code(s):
@@ -51,6 +80,8 @@ class Lowerer:
         self.arrays = {}
         self.calls = set()
         self.callees = {}                     # 이름 → gcc.Function (인라이닝용으로 함께 내린다)
+        self.mem_vars = {}                    # PROMOTE_LOCALS: 지역 VarDecl → IR 변수 이름
+        self.ptr_alias = {}                   # PROMOTE_LOCALS: SSA 포인터 버전 → IR 변수 이름
 
     def fail(self, what, why):
         raise V2Error(f"{self.fname}: {why}: '{what}'")
@@ -199,7 +230,36 @@ class Lowerer:
                 self.names[v] = b if k == 0 else f"{b}.{k}"
         self.nodes = nodes
 
+    # ---------------------------------------------- PROMOTE_LOCALS: 메모리 지역 변수
+    def _local(self, n):
+        """승격할 수 있는 지역 int 변수면 IR 변수 이름, 아니면 None."""
+        if not (PROMOTE_LOCALS and isinstance(n, gcc.VarDecl)) or getattr(n, "static", False):
+            return None
+        if not _int32(n.type) or getattr(n.type, "volatile", False):
+            return None
+        key = str(n.name)
+        names = self.mem_vars.setdefault(key, [])
+        for decl, name in names:
+            if decl == n:
+                return name
+        name = f"{key}.mem" if not names else f"{key}.mem{len(names)}"
+        names.append((n, name))
+        return name
+
+    def _place(self, n):
+        """메모리 위치 n (VarDecl 또는 *p) 이 승격된 지역 변수면 그 IR 변수 이름."""
+        if isinstance(n, gcc.VarDecl):
+            return self._local(n)
+        if PROMOTE_LOCALS and isinstance(n, gcc.MemRef) and isinstance(n.operand, gcc.SsaName):
+            name = self.ptr_alias.get(n.operand.version)
+            if name is not None and str(n) == "*" + str(n.operand):     # 오프셋 0 역참조만
+                return name
+        return None
+
     def opnd(self, n, what):
+        place = self._place(n) if PROMOTE_LOCALS else None
+        if place is not None:
+            return ("var", place)
         if isinstance(n, gcc.IntegerCst):
             self._check_type(n, what)
             return ("const", int(n.constant))
@@ -244,11 +304,24 @@ class Lowerer:
             out.append({"op": "store", "array": arr, "index": self.opnd(s.lhs.index, s),
                         "a": self.opnd(s.rhs[0], s)})
             return
-        if not isinstance(s.lhs, gcc.SsaName):
-            self.fail(s, "store to a global scalar / memory is not supported")
-        self._check_type(s.lhs, s)
-        d = self.names[s.lhs.version]
-        if code == "ArrayRef":                                      # 배열 읽기
+        if PROMOTE_LOCALS:
+            if (code == "AddrExpr" and isinstance(s.lhs, gcc.SsaName)
+                    and self._local(s.rhs[0].operand) is not None):
+                self.ptr_alias[s.lhs.version] = self._local(s.rhs[0].operand)   # p = &v: 코드 없음
+                return
+            if code == "Constructor" and self._local(s.lhs) is not None:       # v ={v} {CLOBBER}
+                return
+        place = self._place(s.lhs) if PROMOTE_LOCALS else None
+        if place is not None:
+            d = place
+        else:
+            if not isinstance(s.lhs, gcc.SsaName):
+                self.fail(s, "store to a global scalar / memory is not supported")
+            self._check_type(s.lhs, s)
+            d = self.names[s.lhs.version]
+        if PROMOTE_LOCALS and code in ("VarDecl", "MemRef") and self._place(s.rhs[0]) is not None:
+            out.append({"op": "copy", "dst": d, "a": self.opnd(s.rhs[0], s)})
+        elif code == "ArrayRef":                                      # 배열 읽기
             ref = s.rhs[0]
             arr = self._array(ref, s)
             out.append({"op": "load", "dst": d, "array": arr, "index": self.opnd(ref.index, s)})
@@ -325,6 +398,9 @@ class Lowerer:
                     cmp = CMP.get(_code(s))
                     if cmp is None:
                         self.fail(s, f"comparison {_code(s)}")
+                    if (ENUM_AS_INT and cmp not in ("==", "!=")
+                            and any(_enum_unsigned(getattr(x, "type", None)) for x in (s.lhs, s.rhs))):
+                        self.fail(s, "ordered comparison of an unsigned enum")
                     t = f = None
                     for e in bb.succs:
                         if e.true_value:
