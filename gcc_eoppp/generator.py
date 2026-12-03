@@ -35,6 +35,9 @@ class EFlowGenerator:
         self.gpc_meta = {}
         # v1.0: 함수별 배치/사용률 지표 수집 (저널 리뷰 대응 — 정량 지표)
         self.func_reports = []
+        # 차등 검증용 심볼 (symbols.json). MIF 내용에는 영향을 주지 않는다.
+        self.symbols = []
+        self.call_args = {}      # 함수 이름 → main()의 호출 인자 (상수가 아니면 None)
 
     def generate(self, fun, base_gpc):
         init_gpc = base_gpc + 0
@@ -79,6 +82,11 @@ class EFlowGenerator:
                 f"(e.g. r{d} <- r{src}, dist {dist:+d})")
         core_codes = self._encode_zy_codes(core_ops)
         self._assemble_and_emit_gpcs(core_codes, init_gpc, op_gpc)
+        try:
+            self.symbols.append(self._function_symbols(fun, reg_map, core_ops, init_gpc, op_gpc))
+        except Exception as e:                       # 심볼 기록 실패는 MIF 생성에 영향 없음
+            self.symbols.append({"name": func_name, "gpc_start": init_gpc, "gpc_end": op_gpc,
+                                 "exit_gpc": op_gpc + 1, "symbols_error": f"{type(e).__name__}: {e}"})
 
         # ── v1.0: 함수별 정량 지표 수집 ──
         cores_used = len(reg_map)
@@ -933,6 +941,131 @@ class EFlowGenerator:
         self._write_mif_file(path_z, self.buffer_z, self.buffer_cmt, "Z-Bank (Instruction)", None)
         self._write_mif_file(path_y, self.buffer_y, self.buffer_cmt, "Y-Bank (Data)", None)
         self._write_metrics()
+        try:
+            self._write_symbols()
+        except Exception:
+            pass
+
+    # =========================================================================
+    # 차등 검증용 symbols.json (evaluation/v1_sim.py, v1_difftest.py)
+    #   2.0 형식과 호환: functions[{name, gpc_start, gpc_end, exit_gpc, return, arrays}], halt_gpc
+    #   MIF 생성 결과를 읽기만 하며 MIF 내용을 바꾸지 않는다.
+    # =========================================================================
+    def _array_decl_info(self, fun):
+        """매핑된 블록에서 접근하는 전역 배열의 선언 정보 {이름: {size, init, elem_type}}."""
+        out = {}
+        for bb in fun.cfg.basic_blocks:
+            if not self._mapped(bb):
+                continue
+            for stmt in bb.gimple:
+                if not isinstance(stmt, gcc.GimpleAssign):
+                    continue
+                for node in [stmt.lhs] + list(stmt.rhs):
+                    arr = node if isinstance(node, gcc.ArrayRef) else getattr(node, "operand", None)
+                    if not isinstance(arr, gcc.ArrayRef):
+                        continue
+                    base, _ = self._arrayref_parts(arr)
+                    decl = getattr(arr, "array", None)
+                    if base in out or decl is None:
+                        continue
+                    t = getattr(decl, "type", None)
+                    rng = getattr(t, "range", None)
+                    size = int(rng.max_value) + 1 if rng is not None and rng.max_value is not None else None
+                    init = [0] * size if size else []
+                    init_ok = True
+                    initial = getattr(decl, "initial", None)
+                    if initial is not None and size:
+                        try:
+                            for k, v in initial.elements:
+                                if isinstance(k, gcc.IntegerCst) and isinstance(v, gcc.IntegerCst) \
+                                        and 0 <= int(k.constant) < size:
+                                    init[int(k.constant)] = int(v.constant)
+                                else:
+                                    init_ok = False
+                        except Exception:
+                            init_ok = False
+                    out[base] = {"size": size, "init": init, "init_ok": init_ok,
+                                 "elem_type": str(getattr(t, "type", "?")),
+                                 "global": bool(getattr(decl, "static", False)) or
+                                           isinstance(getattr(decl, "context", None), getattr(gcc, "TranslationUnitDecl", ())) }
+        return out
+
+    def _function_symbols(self, fun, reg_map, core_ops, init_gpc, op_gpc):
+        name = str(getattr(fun, "decl", "unknown"))
+        rv = self.features.get("return_value")
+        ret = None
+        if rv:
+            m = re.match(r"^constant (-?\d+)", rv)
+            m2 = re.match(r"^r(\d+) ", rv)
+            ret = {"const": int(m.group(1))} if m else ({"core": int(m2.group(1))} if m2 else {"raw": rv})
+        decls = self._array_decl_info(fun)
+        arrays = {}
+
+        def put(arr, core, direction):
+            info = dict(decls.get(arr, {"size": None, "init": [], "init_ok": False, "elem_type": "?"}))
+            info.update({"core": core, "dir": direction})
+            if arr in arrays and arrays[arr]["core"] != core:
+                info["conflict"] = sorted({arrays[arr]["core"], core})
+            arrays[arr] = info
+
+        kind = "mac" if self.features.get("has_mac") else "generic"
+        if kind == "mac":
+            lay = getattr(self, "_mac_layout", {}) or {}
+            ik = lay.get("input_key", "")
+            put(ik.split("[")[0], lay.get("input_core"), "in")
+            root = next((nd for nd in lay.get("red_nodes", []) if nd["root"]), None)
+            if root is not None:
+                put(lay.get("out_base"), root["core"], "out")
+        elif self._streams:
+            reads, writes = self._streams
+            for nm, info in reg_map.items():
+                mm = re.match(r"^(\w+)\[\w+\]$", nm)
+                if not mm:
+                    continue
+                if mm.group(1) in reads:
+                    put(mm.group(1), info["idx"], "in")
+                elif mm.group(1) in writes:
+                    put(mm.group(1), info["idx"], "out")
+        neg = {}
+        for i, op in core_ops.items():
+            ns = op.get("neg_sources")
+            if ns and (op.get("sum_neg") or (op.get("ctrl_bits", 0) & ZCtrl.SUM_NEG)) \
+                    and not op.get("branch_hold"):
+                neg[str(i)] = ns
+        rtype = None
+        try:
+            rtype = str(fun.decl.type.type)
+        except Exception:
+            pass
+        mac = None
+        if kind == "mac":
+            lay = getattr(self, "_mac_layout", {}) or {}
+            mac = {"depth": lay.get("depth"), "taps": lay.get("N"),
+                   "has_shift": bool(self.features.get("has_shift"))}
+        return {
+            "name": name, "kind": kind,
+            "gpc_start": init_gpc, "gpc_end": op_gpc, "exit_gpc": op_gpc + 1,
+            "return": ret, "return_type": rtype,
+            "call_args": self.call_args.get(name),
+            "arrays": arrays,
+            "sum_neg_intent": neg,
+            "trip_count": self._static_trip_count(fun),
+            "mac": mac,
+            "vars": {k: v["idx"] for k, v in reg_map.items()},
+            "cond_rhs_negated": sorted(self.cond_rhs_names & set(reg_map)),
+        }
+
+    def _write_symbols(self):
+        import json
+        n_rows_emitted = 16          # _write_mif_file 은 GPC 0..15 만 기록한다
+        sym = {
+            "format": "eoppp-v1-symbols/1",
+            "functions": self.symbols,
+            "halt_gpc": max((f["exit_gpc"] for f in self.symbols), default=0),
+            "mif_rows_emitted": n_rows_emitted,
+        }
+        with open(os.path.join(self.output_dir, "symbols.json"), "w", encoding="utf-8") as f:
+            json.dump(sym, f, indent=1)
 
     # =========================================================================
     # v1.0: 정량 지표 리포트 (저널 Evaluation 보강용)
@@ -1930,6 +2063,7 @@ class EFlowGenerator:
                     "a_bank_wr":    False,
                     "a_addr_mode":  0,
                     "coeff_val":    None,
+                    "neg_sources":  None,   # symbols.json 전용: SUM_NEG 뺄셈에서 부호를 뒤집을 의도의 소스
                 }
  
                 if sym in ("*", "<<", ">>"):
@@ -1999,6 +2133,9 @@ class EFlowGenerator:
                         "opcode": f"{mapped_op:02x}",
                         "sources": srcs,
                         "sum_neg": bool(mapped_ctrl & ZCtrl.SUM_NEG),
+                        "neg_sources": ({"plus": [i1] if i1 is not None else [],
+                                         "minus": [i2] if i2 is not None else []}
+                                        if sym == "-" else None),
                         "op_comment": _comment,
                         "op_rc": f"{(r1 if r1 else op1)}" + (f"{sym}{(r2 if r2 else op2)}" if op2 else ""),
                     })

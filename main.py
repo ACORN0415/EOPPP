@@ -202,6 +202,10 @@ class EOPPPExtension(gcc.GimplePass):
                             and fname not in self.processed_functions):
                         target_fun = getattr(stmt.fndecl, 'function', None)
                         if target_fun:
+                            # symbols.json 용: 호출 인자 (상수만; 네이티브 대조 실행에서 같은 인자로 호출)
+                            self.generator.call_args[fname] = [
+                                int(a.constant) if isinstance(a, gcc.IntegerCst) else None
+                                for a in (getattr(stmt, 'args', None) or [])]
                             passed = self._process_target_function(target_fun)
                             if not passed:
                                 all_passed = False
